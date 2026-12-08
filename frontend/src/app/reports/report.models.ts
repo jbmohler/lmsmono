@@ -120,15 +120,39 @@ export interface PayeeSummaryResponse {
   data: PayeeSummaryRow[];
 }
 
-export interface AccountRunningBalanceRow {
+/** One split posted to the report's account. Amounts are sign-adjusted so the
+ * account's natural side (debit for assets/expenses, credit otherwise) is positive. */
+export interface AccountActivityRow {
+  /** Null for speculative rows, which have no recorded transaction. */
   tid: string | null;
   trandate: string;
   reference: string | null;
   payee: string | null;
   memo: string | null;
-  amount: number | null;
+  amount: number;
+  /** Running balance after this row; null for non-balance-sheet accounts. */
   balance: number | null;
+  /** Split carries the 'Bank Reconciled' tag. */
+  is_reconciled: boolean;
+  /** A predicted recurring transaction (running balance report only). */
   is_speculative: boolean;
+}
+
+export interface AccountActivityResponse {
+  account_id: string;
+  account_name: string;
+  balance_sheet: boolean;
+  debit_account: boolean;
+  d1: string;
+  /** Null when the report runs to the end of the data (running balance). */
+  d2: string | null;
+  total: number;
+  /** Balance at the close of initial_date (the day before d1) and after the last
+   * row; null for non-balance-sheet accounts. */
+  initial_date: string | null;
+  initial_balance: number | null;
+  final_balance: number | null;
+  data: AccountActivityRow[];
 }
 
 /** A transaction whose splits don't net to zero within one journal. */

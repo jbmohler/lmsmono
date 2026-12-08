@@ -187,6 +187,13 @@ export const routes: Routes = [
       import('./reports/account-running-balance/account-running-balance.component').then(m => m.AccountRunningBalanceComponent),
   },
   {
+    path: 'reports/account-activity',
+    canActivate: [authGuard],
+    title: 'Account Activity',
+    loadComponent: () =>
+      import('./reports/account-activity/account-activity.component').then(m => m.AccountActivityComponent),
+  },
+  {
     path: 'reports/payee-summary',
     canActivate: [authGuard],
     title: 'Payee Summary',

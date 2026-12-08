@@ -1,15 +1,18 @@
 import calendar
+import dataclasses
 import datetime
+import re
 from typing import Any
 
 import psycopg
 import psycopg.rows
-from litestar import Controller, get
+from litestar import Controller, Response, get
 from litestar.exceptions import HTTPException, NotFoundException
 from litestar.params import Parameter
 
 from core.guards import require_capability
 from core.responses import ColumnMeta, MultiRowResponse
+from core.xlsx import FILL_ASSETS, FILL_SUBTOTAL, ReportSheet
 
 
 # ---------------------------------------------------------------------------
@@ -384,17 +387,15 @@ def sql_payee_summary() -> str:
     """
 
 
-def sql_account_running_balance() -> str:
-    """Ledger-style running balance for a single balance sheet account with speculative future rows."""
+def sql_speculative_rows() -> str:
+    """Predicted near-future splits for one account.
+
+    Any payee/memo pair seen at least twice in the last 12 months is treated as
+    recurring at its average interval; occurrences that land in the next three
+    weeks are returned with the average amount (raw debit sign).
+    """
     return """
         WITH
-        balances AS (
-            SELECT COALESCE(SUM(splits.sum), 0) AS debit
-            FROM hacc.splits
-            JOIN hacc.transactions ON transactions.tid = splits.stid
-            WHERE splits.account_id = %(account_id)s
-              AND transactions.trandate <= %(d)s
-        ),
         recent_txns AS (
             SELECT transactions.trandate, transactions.payee, transactions.memo, splits.sum AS amount
             FROM hacc.splits
@@ -405,81 +406,26 @@ def sql_account_running_balance() -> str:
         recurrence_groups AS (
             SELECT
                 payee, memo,
-                COUNT(*) AS occurrence_count,
                 MAX(trandate) AS last_date,
                 AVG(amount) AS avg_amount,
-                CASE WHEN COUNT(*) > 1
-                    THEN (MAX(trandate) - MIN(trandate))::FLOAT / (COUNT(*) - 1)
-                    ELSE NULL
-                END AS avg_days_between
+                (MAX(trandate) - MIN(trandate))::FLOAT / (COUNT(*) - 1) AS avg_days_between
             FROM recent_txns
             GROUP BY payee, memo
             HAVING COUNT(*) >= 2
         ),
         speculative AS (
             SELECT
-                NULL::UUID AS tid,
                 (rg.last_date + (rg.avg_days_between * g.n)::INTEGER)::DATE AS trandate,
-                NULL::TEXT AS reference,
                 rg.payee, rg.memo,
-                rg.avg_amount AS amount,
-                TRUE AS is_speculative
+                rg.avg_amount AS amount
             FROM recurrence_groups rg
             CROSS JOIN generate_series(1, 30) AS g(n)
-            WHERE rg.avg_days_between IS NOT NULL
-              AND (rg.last_date + (rg.avg_days_between * g.n)::INTEGER)::DATE
-                  BETWEEN CURRENT_DATE AND CURRENT_DATE + INTERVAL '3 weeks'
-        ),
-        all_rows AS (
-            SELECT NULL::UUID AS tid, %(d)s::DATE AS trandate, NULL::TEXT AS reference,
-                   'Initial Balance'::TEXT AS payee, NULL::TEXT AS memo,
-                   NULL::NUMERIC(12,2) AS amount, FALSE AS is_speculative
-            UNION ALL
-            SELECT transactions.tid, transactions.trandate, transactions.tranref AS reference,
-                   transactions.payee, transactions.memo, splits.sum AS amount, FALSE AS is_speculative
-            FROM hacc.splits
-            JOIN hacc.transactions ON transactions.tid = splits.stid
-            WHERE splits.account_id = %(account_id)s
-              AND transactions.trandate > %(d)s
-            UNION ALL
-            SELECT tid, trandate, reference, payee, memo, amount, is_speculative
-            FROM speculative
         )
-        SELECT
-            tid, trandate, reference, payee, memo, amount, is_speculative,
-            (SELECT debit FROM balances) + COALESCE(SUM(amount) OVER (ORDER BY trandate, amount), 0) AS balance
-        FROM all_rows
-        ORDER BY trandate, amount
+        SELECT trandate, payee, memo, amount
+        FROM speculative
+        WHERE trandate BETWEEN CURRENT_DATE AND CURRENT_DATE + INTERVAL '3 weeks'
+        ORDER BY trandate, payee, memo
     """
-
-
-ACCOUNT_RUNNING_BALANCE_COLUMNS = [
-    ColumnMeta(key="tid", label="Transaction ID", type="uuid"),
-    ColumnMeta(key="trandate", label="Date", type="date"),
-    ColumnMeta(key="reference", label="Reference", type="string"),
-    ColumnMeta(key="payee", label="Payee", type="string"),
-    ColumnMeta(key="memo", label="Memo", type="string"),
-    ColumnMeta(key="amount", label="Amount", type="currency"),
-    ColumnMeta(key="balance", label="Balance", type="currency"),
-    ColumnMeta(key="is_speculative", label="Speculative", type="boolean"),
-]
-
-
-def transform_arb_row(row: dict, debit_account: bool) -> dict:
-    """Transform an account running balance row, sign-adjusting for credit accounts."""
-    sign = 1 if debit_account else -1
-    raw_amount = row["amount"]
-    raw_balance = row["balance"]
-    return {
-        "tid": str(row["tid"]) if row["tid"] else None,
-        "trandate": row["trandate"].isoformat() if hasattr(row["trandate"], "isoformat") else row["trandate"],
-        "reference": row["reference"],
-        "payee": row["payee"],
-        "memo": row["memo"],
-        "amount": float(raw_amount * sign) if raw_amount is not None else None,
-        "balance": float(raw_balance * sign) if raw_balance is not None else None,
-        "is_speculative": row["is_speculative"],
-    }
 
 
 def sql_unbalanced_transactions() -> str:
@@ -544,6 +490,287 @@ def transform_unbalanced_row(row: dict) -> dict:
         "imbalance": round(row["imbalance"], 2),
         "txn_imbalance": round(row["txn_imbalance"], 2),
     }
+
+
+# ---------------------------------------------------------------------------
+# Account activity
+# ---------------------------------------------------------------------------
+
+
+def sql_account_activity() -> str:
+    """Every split posted to one account within [d1, d2], one row per split."""
+    return """
+        SELECT
+            transactions.tid,
+            transactions.trandate,
+            transactions.tranref AS reference,
+            transactions.payee,
+            transactions.memo,
+            splits.sum AS amount,
+            EXISTS (
+                SELECT 1
+                FROM hacc.tagsplits
+                JOIN hacc.tags ON tags.id = tagsplits.tag_id
+                WHERE tagsplits.split_id = splits.sid
+                  AND tags.tag_name = 'Bank Reconciled'
+            ) AS is_reconciled
+        FROM hacc.splits
+        JOIN hacc.transactions ON transactions.tid = splits.stid
+        WHERE splits.account_id = %(account_id)s
+          AND transactions.trandate >= %(d1)s
+          AND (%(d2)s::DATE IS NULL OR transactions.trandate <= %(d2)s)
+        ORDER BY transactions.trandate, transactions.tranref, transactions.payee, splits.sum, transactions.tid
+    """
+
+
+def sql_account_balance_before() -> str:
+    """Net debit balance of one account from all splits dated before d."""
+    return """
+        SELECT COALESCE(SUM(splits.sum), 0) AS debit
+        FROM hacc.splits
+        JOIN hacc.transactions ON transactions.tid = splits.stid
+        WHERE splits.account_id = %(account_id)s
+          AND transactions.trandate < %(d)s
+    """
+
+
+@dataclasses.dataclass
+class AccountMeta:
+    acc_name: str
+    balance_sheet: bool
+    debit_account: bool
+
+    @property
+    def sign(self) -> int:
+        """Multiplier turning a raw (debit-positive) amount into the account's natural sign."""
+        return 1 if self.debit_account else -1
+
+
+async def fetch_account_meta(conn: psycopg.AsyncConnection, account_id: str) -> AccountMeta:
+    """Name and account-type flags for one account; 404 if it doesn't exist."""
+    async with conn.cursor(row_factory=psycopg.rows.dict_row) as cur:
+        await cur.execute(
+            "SELECT accounts.acc_name, accounttypes.balance_sheet, accounttypes.debit AS debit_account "
+            "FROM hacc.accounts "
+            "JOIN hacc.accounttypes ON accounttypes.id = accounts.type_id "
+            "WHERE accounts.id = %(account_id)s",
+            {"account_id": account_id},
+        )
+        row = await cur.fetchone()
+    if row is None:
+        raise NotFoundException(detail="Account not found")
+    return AccountMeta(
+        acc_name=row["acc_name"],
+        balance_sheet=bool(row["balance_sheet"]),
+        debit_account=bool(row["debit_account"]),
+    )
+
+
+@dataclasses.dataclass
+class AccountActivityRow:
+    # None for speculative rows, which have no recorded transaction.
+    tid: str | None
+    trandate: str
+    reference: str | None
+    payee: str | None
+    memo: str | None
+    amount: float
+    # Running balance after this row; None for non-balance-sheet accounts.
+    balance: float | None
+    # Split carries the 'Bank Reconciled' tag.
+    is_reconciled: bool = False
+    # A predicted recurring transaction (running balance report only).
+    is_speculative: bool = False
+
+
+@dataclasses.dataclass
+class AccountActivityResponse:
+    account_id: str
+    account_name: str
+    balance_sheet: bool
+    debit_account: bool
+    d1: str
+    # None when the report runs to the end of the recorded data.
+    d2: str | None
+    # Sum of the rows (sign-adjusted so the account's natural side is positive).
+    total: float
+    # Balance at the close of initial_date (the day before d1) and after the
+    # last row; None for non-balance-sheet accounts.
+    initial_date: str | None
+    initial_balance: float | None
+    final_balance: float | None
+    data: list[AccountActivityRow]
+
+
+async def fetch_account_activity(
+    conn: psycopg.AsyncConnection,
+    account_id: str,
+    d1: datetime.date,
+    d2: datetime.date | None,
+) -> AccountActivityResponse:
+    """Load the activity of one account, with a running balance for balance sheet accounts.
+
+    Covers [d1, d2], or everything from d1 on when d2 is None. Amounts are
+    sign-adjusted so the account's natural side is positive (debits for
+    assets/expenses, credits for liabilities/equity/income).
+    """
+    meta = await fetch_account_meta(conn, account_id)
+
+    async with conn.cursor(row_factory=psycopg.rows.dict_row) as cur:
+        await cur.execute(sql_account_activity(), {"account_id": account_id, "d1": d1, "d2": d2})
+        rows = await cur.fetchall()
+
+    initial: float | None = None
+    if meta.balance_sheet:
+        async with conn.cursor(row_factory=psycopg.rows.dict_row) as cur:
+            await cur.execute(sql_account_balance_before(), {"account_id": account_id, "d": d1})
+            bal_row = await cur.fetchone()
+        initial = _natural(bal_row["debit"] if bal_row else 0, meta.sign)
+
+    data = [
+        AccountActivityRow(
+            tid=str(row["tid"]),
+            trandate=row["trandate"].isoformat(),
+            reference=row["reference"],
+            payee=row["payee"],
+            memo=row["memo"],
+            amount=_natural(row["amount"], meta.sign),
+            balance=None,
+            is_reconciled=bool(row["is_reconciled"]),
+        )
+        for row in rows
+    ]
+
+    report = AccountActivityResponse(
+        account_id=account_id,
+        account_name=meta.acc_name,
+        balance_sheet=meta.balance_sheet,
+        debit_account=meta.debit_account,
+        d1=d1.isoformat(),
+        d2=d2.isoformat() if d2 else None,
+        total=0.0,
+        initial_date=(d1 - datetime.timedelta(days=1)).isoformat() if meta.balance_sheet else None,
+        initial_balance=initial,
+        final_balance=None,
+        data=data,
+    )
+    _apply_running_balance(report)
+    return report
+
+
+def _natural(raw: Any, sign: int) -> float:
+    """Raw debit-positive amount -> account's natural sign, rounded to cents.
+
+    "+ 0.0" folds -0.0 (a zero on a credit account) to 0.0.
+    """
+    return round(float(raw or 0) * sign, 2) + 0.0
+
+
+def _apply_running_balance(report: AccountActivityResponse) -> None:
+    """(Re)compute total, per-row running balance and final balance from report.data."""
+    running = report.initial_balance
+    total = 0.0
+    for row in report.data:
+        total = round(total + row.amount, 2)
+        if running is not None:
+            running = round(running + row.amount, 2)
+        row.balance = running
+    report.total = total
+    report.final_balance = running
+
+
+async def fetch_account_running_balance(
+    conn: psycopg.AsyncConnection,
+    account_id: str,
+    d: datetime.date,
+) -> AccountActivityResponse:
+    """Account activity from d onward, plus speculative near-future rows merged in by date."""
+    report = await fetch_account_activity(conn, account_id, d, None)
+    if not report.balance_sheet:
+        raise HTTPException(status_code=400, detail="Account is not a balance sheet account")
+    sign = 1 if report.debit_account else -1
+
+    async with conn.cursor(row_factory=psycopg.rows.dict_row) as cur:
+        await cur.execute(sql_speculative_rows(), {"account_id": account_id})
+        rows = await cur.fetchall()
+    speculative = [
+        AccountActivityRow(
+            tid=None,
+            trandate=row["trandate"].isoformat(),
+            reference=None,
+            payee=row["payee"],
+            memo=row["memo"],
+            amount=_natural(row["amount"], sign),
+            balance=None,
+            is_speculative=True,
+        )
+        for row in rows
+    ]
+    # Stable sort: recorded rows keep their order and precede predictions on the same day.
+    report.data = sorted(report.data + speculative, key=lambda r: (r.trandate, r.is_speculative))
+    _apply_running_balance(report)
+    return report
+
+
+def build_account_activity_xlsx(report: AccountActivityResponse) -> bytes:
+    """Account activity workbook: the ledger rows, bracketed by initial and
+    final balance lines for balance sheet accounts, or followed by a total
+    line otherwise.
+    """
+    val_headers = ["Amount", "Balance"] if report.balance_sheet else ["Amount"]
+    text_headers = ["Date", "Ref", "Payee", "Memo"] + (["Rec"] if report.balance_sheet else [])
+    rs = ReportSheet("Account Activity", n_text=len(text_headers), n_val=len(val_headers))
+    rs.write_title(f"Account Activity — {report.account_name}")
+    rs.write_note(f"{report.d1} through {report.d2 or 'end of data'}")
+    rs.write_generated()
+    rs.write_blank()
+    rs.write_headers(text_headers, val_headers)
+    widths: list[float] = [12, 12, 32, 36, 14, 14]
+    if report.balance_sheet:
+        widths.insert(4, 6)  # Rec column sits between Memo and the amounts
+    rs.set_col_widths(widths)
+
+    if report.balance_sheet:
+        rs.write_value_row(
+            f"Initial Balance ({report.initial_date})", [None, report.initial_balance], fill=FILL_SUBTOTAL,
+        )
+
+    first_data_row = rs.row
+    for row in report.data:
+        values: list[float | None] = [row.amount]
+        if report.balance_sheet:
+            values.append(row.balance)
+        texts: list[str | datetime.date] = [
+            datetime.date.fromisoformat(row.trandate), row.reference or "", row.payee or "", row.memo or "",
+        ]
+        if report.balance_sheet:
+            texts.append("R" if row.is_reconciled else "")
+        rs.write_data_row(texts, values)
+
+    if report.balance_sheet:
+        rs.write_value_row(
+            f"Final Balance ({report.d2})" if report.d2 else "Final Balance",
+            [None, report.final_balance],
+            fill=FILL_ASSETS,
+        )
+    elif report.data:
+        rs.write_formula_row("Total", {0: f"=SUM({rs.val_range(first_data_row, rs.row - 1)})"}, fill=FILL_ASSETS)
+    else:
+        rs.write_value_row("Total", [0.0], fill=FILL_ASSETS)
+
+    return rs.to_bytes()
+
+
+def _parse_date(value: str) -> datetime.date:
+    try:
+        return datetime.date.fromisoformat(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid date: {value}") from exc
+
+
+def _slugify(text: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", text).strip("-")
+    return slug or "account"
 
 
 class FinancialsController(Controller):
@@ -691,17 +918,7 @@ class FinancialsController(Controller):
         date2: str = Parameter(description="End date (ISO 8601)"),
     ) -> dict[str, Any]:
         """Payee summary for a single account over a date range."""
-        async with conn.cursor(row_factory=psycopg.rows.dict_row) as cur:
-            await cur.execute(
-                "SELECT accounts.acc_name, accounttypes.debit AS debit_account "
-                "FROM hacc.accounts "
-                "JOIN hacc.accounttypes ON accounttypes.id = accounts.type_id "
-                "WHERE accounts.id = %(account_id)s",
-                {"account_id": account_id},
-            )
-            meta = await cur.fetchone()
-        if meta is None:
-            raise NotFoundException(detail="Account not found")
+        meta = await fetch_account_meta(conn, account_id)
 
         async with conn.cursor(row_factory=psycopg.rows.dict_row) as cur:
             await cur.execute(
@@ -720,10 +937,10 @@ class FinancialsController(Controller):
         ]
 
         return {
-            "account_name": meta["acc_name"],
+            "account_name": meta.acc_name,
             "date1": date1,
             "date2": date2,
-            "debit_account": meta["debit_account"],
+            "debit_account": meta.debit_account,
             "data": data,
         }
 
@@ -784,30 +1001,40 @@ class FinancialsController(Controller):
             default=None,
             description="Start date (ISO 8601). Defaults to start of current year.",
         ),
-    ) -> MultiRowResponse:
-        """Ledger-style running balance for a single balance sheet account."""
-        today = datetime.date.today()
-        if d is None:
-            d = today.replace(month=1, day=1).isoformat()
-        async with conn.cursor(row_factory=psycopg.rows.dict_row) as cur:
-            await cur.execute(
-                "SELECT accounttypes.balance_sheet, accounttypes.debit AS debit_account "
-                "FROM hacc.accounts "
-                "JOIN hacc.accounttypes ON accounttypes.id = accounts.type_id "
-                "WHERE accounts.id = %(account_id)s",
-                {"account_id": account_id},
-            )
-            meta = await cur.fetchone()
-        if meta is None:
-            raise NotFoundException(detail="Account not found")
-        if not meta["balance_sheet"]:
-            raise HTTPException(status_code=400, detail="Account is not a balance sheet account")
-        debit_account = meta["debit_account"]
-        async with conn.cursor(row_factory=psycopg.rows.dict_row) as cur:
-            await cur.execute(sql_account_running_balance(), {"account_id": account_id, "d": d})
-            rows = await cur.fetchall()
-        data = [transform_arb_row(dict(row), debit_account) for row in rows]
-        return MultiRowResponse(columns=ACCOUNT_RUNNING_BALANCE_COLUMNS, data=data)
+    ) -> AccountActivityResponse:
+        """Ledger-style running balance for a single balance sheet account, from d onward,
+        with speculative near-future recurring transactions."""
+        start = _parse_date(d) if d else datetime.date.today().replace(month=1, day=1)
+        return await fetch_account_running_balance(conn, account_id, start)
+
+    @get("/account-activity", guards=[require_capability("transactions:read")])
+    async def account_activity(
+        self,
+        conn: psycopg.AsyncConnection,
+        account_id: str = Parameter(description="Account UUID"),
+        d1: str = Parameter(description="Start date, inclusive (ISO 8601)"),
+        d2: str = Parameter(description="End date, inclusive (ISO 8601)"),
+    ) -> AccountActivityResponse:
+        """Activity of one account over a date range; running balance for balance sheet accounts."""
+        return await fetch_account_activity(conn, account_id, _parse_date(d1), _parse_date(d2))
+
+    @get("/account-activity/export", guards=[require_capability("transactions:read")])
+    async def account_activity_export(
+        self,
+        conn: psycopg.AsyncConnection,
+        account_id: str = Parameter(description="Account UUID"),
+        d1: str = Parameter(description="Start date, inclusive (ISO 8601)"),
+        d2: str = Parameter(description="End date, inclusive (ISO 8601)"),
+    ) -> Response:
+        """Download the account activity report as a formatted xlsx."""
+        report = await fetch_account_activity(conn, account_id, _parse_date(d1), _parse_date(d2))
+        content = build_account_activity_xlsx(report)
+        filename = f"activity-{_slugify(report.account_name)}-{report.d1}-{report.d2 or 'end'}.xlsx"
+        return Response(
+            content=content,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
     @get(
         "/unbalanced-transactions",

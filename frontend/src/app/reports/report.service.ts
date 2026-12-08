@@ -4,7 +4,7 @@ import { Observable, forkJoin } from 'rxjs';
 import { ApiService } from '@core/api/api.service';
 import { MultiRowResponse } from '@core/api/api.types';
 import {
-  AccountRunningBalanceRow,
+  AccountActivityResponse,
   BalanceSheetRow,
   MultiPeriodBalanceSheetResponse,
   PayeeSummaryResponse,
@@ -51,11 +51,21 @@ export class ReportService {
     });
   }
 
-  accountRunningBalance(accountId: string, d: string): Observable<MultiRowResponse<AccountRunningBalanceRow>> {
-    return this.api.getMany<AccountRunningBalanceRow>('/api/reports/account-running-balance', {
-      account_id: accountId,
-      d,
-    });
+  /** Account activity from d onward, plus speculative near-future rows. */
+  accountRunningBalance(accountId: string, d: string): Observable<AccountActivityResponse> {
+    const params = new HttpParams().set('account_id', accountId).set('d', d);
+    return this.http.get<AccountActivityResponse>('/api/reports/account-running-balance', { params });
+  }
+
+  accountActivity(accountId: string, d1: string, d2: string): Observable<AccountActivityResponse> {
+    const params = new HttpParams().set('account_id', accountId).set('d1', d1).set('d2', d2);
+    return this.http.get<AccountActivityResponse>('/api/reports/account-activity', { params });
+  }
+
+  /** Download URL for the xlsx export of the same report. */
+  accountActivityExportUrl(accountId: string, d1: string, d2: string): string {
+    const params = new HttpParams().set('account_id', accountId).set('d1', d1).set('d2', d2);
+    return `/api/reports/account-activity/export?${params.toString()}`;
   }
 
   paySummary(accountId: string, date1: string, date2: string): Observable<PayeeSummaryResponse> {

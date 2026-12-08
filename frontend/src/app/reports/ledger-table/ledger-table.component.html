@@ -1,0 +1,86 @@
+@let r = report();
+<div class="card overflow-hidden">
+  <table class="table-fixed">
+    <thead>
+      <tr>
+        <th class="hidden md:table-cell w-24">Date</th>
+        <th class="hidden md:table-cell w-28">Reference</th>
+        <th>Payee</th>
+        <th class="hidden lg:table-cell">Memo</th>
+        @if (r.balance_sheet) {
+          <th class="text-center w-12" title="Reconciled">Rec</th>
+        }
+        <th class="text-right w-[13ch]">Amount</th>
+        @if (r.balance_sheet) {
+          <th class="text-right w-[13ch]">Balance</th>
+        }
+      </tr>
+    </thead>
+    <tbody>
+      @if (r.balance_sheet) {
+        <tr class="cursor-default bg-gray-50">
+          <td class="hidden md:table-cell text-sm text-gray-500 whitespace-nowrap">{{ r.initial_date | date:'shortDate' }}</td>
+          <td class="hidden md:table-cell"></td>
+          <td class="font-semibold text-gray-700 truncate max-w-0">Initial Balance</td>
+          <td class="hidden lg:table-cell"></td>
+          <td></td>
+          <td></td>
+          <td class="text-right tabular-nums font-semibold" [class.text-red-600]="(r.initial_balance ?? 0) < 0">{{ r.initial_balance | currency }}</td>
+        </tr>
+      }
+      @for (row of r.data; track $index) {
+        <tr
+          class="row-clickable"
+          [class.italic]="row.is_speculative"
+          [class.bg-amber-50]="row.is_speculative"
+          tabindex="0"
+          (click)="activate(row)"
+          (keydown.enter)="activate(row)"
+        >
+          <td class="hidden md:table-cell text-sm text-gray-500 whitespace-nowrap">{{ row.trandate | date:'shortDate' }}</td>
+          <td class="hidden md:table-cell text-sm text-gray-400 truncate max-w-0">{{ row.reference }}</td>
+          <td class="truncate max-w-0">
+            <span class="cell-primary">{{ row.payee }}</span>
+          </td>
+          <td class="hidden lg:table-cell text-sm text-gray-400 truncate max-w-0">{{ row.memo }}</td>
+          @if (r.balance_sheet) {
+            <td class="text-center text-green-600" [attr.aria-label]="row.is_reconciled ? 'Reconciled' : 'Not reconciled'">
+              @if (row.is_reconciled) { ✓ }
+            </td>
+          }
+          <td class="text-right tabular-nums" [class.text-red-600]="row.amount < 0">{{ row.amount | currency }}</td>
+          @if (r.balance_sheet) {
+            <td class="text-right tabular-nums" [class.text-red-600]="(row.balance ?? 0) < 0">{{ row.balance | currency }}</td>
+          }
+        </tr>
+      } @empty {
+        <tr>
+          <td [attr.colspan]="r.balance_sheet ? 7 : 5" class="text-center text-sm text-gray-400">
+            No activity in this date range.
+          </td>
+        </tr>
+      }
+    </tbody>
+    <tfoot>
+      @if (r.balance_sheet) {
+        <tr>
+          <td class="hidden md:table-cell text-sm text-gray-500 whitespace-nowrap">{{ r.d2 | date:'shortDate' }}</td>
+          <td class="hidden md:table-cell"></td>
+          <td class="font-semibold text-gray-700 truncate max-w-0">Final Balance</td>
+          <td class="hidden lg:table-cell"></td>
+          <td></td>
+          <td class="text-right tabular-nums text-gray-500" title="Net change">{{ r.total | currency }}</td>
+          <td class="text-right tabular-nums font-semibold" [class.text-red-600]="(r.final_balance ?? 0) < 0">{{ r.final_balance | currency }}</td>
+        </tr>
+      } @else {
+        <tr>
+          <td class="hidden md:table-cell"></td>
+          <td class="hidden md:table-cell"></td>
+          <td class="font-semibold text-gray-700">Total</td>
+          <td class="hidden lg:table-cell"></td>
+          <td class="text-right tabular-nums font-semibold" [class.text-red-600]="r.total < 0">{{ r.total | currency }}</td>
+        </tr>
+      }
+    </tfoot>
+  </table>
+</div>

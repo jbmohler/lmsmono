@@ -2,12 +2,13 @@ import { LocalDate } from '@js-joda/core';
 import { Component, computed, effect, inject, signal, ChangeDetectionStrategy } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
 import { RouterLink } from '@angular/router';
-import { CurrencyPipe, DatePipe, KeyValuePipe } from '@angular/common';
+import { KeyValuePipe } from '@angular/common';
 import { Subject, switchMap, filter } from 'rxjs';
 import { AccountService } from '@finances/services/account.service';
 import { PageTitleService } from '@core/page-title.service';
 import { ReportService } from '../report.service';
-import { AccountRunningBalanceRow } from '../report.models';
+import { AccountActivityRow } from '../report.models';
+import { LedgerTableComponent } from '../ledger-table/ledger-table.component';
 import { TransactionEntryComponent } from '../../finances/transactions/transaction-entry/transaction-entry.component';
 
 interface GenerateParams {
@@ -19,7 +20,7 @@ interface GenerateParams {
   selector: 'app-account-running-balance',
   templateUrl: './account-running-balance.component.html',
   styleUrl: './account-running-balance.component.scss',
-  imports: [RouterLink, CurrencyPipe, DatePipe, KeyValuePipe, TransactionEntryComponent],
+  imports: [RouterLink, KeyValuePipe, LedgerTableComponent, TransactionEntryComponent],
   changeDetection: ChangeDetectionStrategy.Eager,
   host: {
     '(window:keydown)': 'handleKeydown($event)',
@@ -43,21 +44,16 @@ export class AccountRunningBalanceComponent {
 
   private generate$ = new Subject<GenerateParams>();
 
-  private response = toSignal(
+  report = toSignal(
     this.generate$.pipe(
       filter((p) => p.accountId.length > 0 && p.d.length === 10),
       switchMap((p) => this.reportService.accountRunningBalance(p.accountId, p.d)),
     ),
   );
 
-  rows = computed<AccountRunningBalanceRow[]>(() => this.response()?.data ?? []);
-
-  // Name of the generated report's account, once loaded — not the pending
-  // dropdown selection, so the title doesn't jump ahead of what's on screen.
-  accountName = computed(() => {
-    if (!this.response()) return '';
-    return this.accountService.accounts().find((a) => a.id === this.selectedAccountId())?.acc_name ?? '';
-  });
+  // Name of the generated report's account — not the pending dropdown
+  // selection, so the title doesn't jump ahead of what's on screen.
+  accountName = computed(() => this.report()?.account_name ?? '');
 
   // Account types with balance_sheet flag for filtering
   private accountTypes = this.accountService.accountTypes;
@@ -112,7 +108,7 @@ export class AccountRunningBalanceComponent {
     this.showEntryDialog.set(true);
   }
 
-  openSpeculative(row: AccountRunningBalanceRow): void {
+  openSpeculative(row: AccountActivityRow): void {
     this.editTransactionId.set(undefined);
     this.newTransactionDate.set(row.trandate);
     this.newTransactionTemplate.set({ payee: row.payee, memo: row.memo });
@@ -136,9 +132,5 @@ export class AccountRunningBalanceComponent {
       event.preventDefault();
       this.generate();
     }
-  }
-
-  isInitialBalance(row: AccountRunningBalanceRow): boolean {
-    return row.payee === 'Initial Balance' && row.tid === null && !row.is_speculative;
   }
 }

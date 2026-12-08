@@ -76,77 +76,16 @@
   </div>
 
   <div class="page-content">
-    @if (rows().length > 0) {
-      <div class="card overflow-hidden">
-        <table class="table-fixed">
-          <thead>
-            <tr>
-              <th class="hidden md:table-cell w-24">Date</th>
-              <th class="hidden md:table-cell w-28">Reference</th>
-              <th>Payee</th>
-              <th class="hidden lg:table-cell">Memo</th>
-              <th class="text-right w-[13ch]">Amount</th>
-              <th class="text-right w-[13ch]">Balance</th>
-            </tr>
-          </thead>
-          <tbody>
-            @for (row of rows(); track row.trandate + (row.tid ?? row.payee ?? '')) {
-              @if (isInitialBalance(row)) {
-                <tr class="cursor-default">
-                  <td class="hidden md:table-cell text-sm text-gray-500 whitespace-nowrap">{{ row.trandate | date:'shortDate' }}</td>
-                  <td class="hidden md:table-cell text-sm text-gray-400"></td>
-                  <td class="font-semibold text-gray-700 truncate max-w-0">Initial Balance</td>
-                  <td class="hidden lg:table-cell text-sm text-gray-400"></td>
-                  <td class="text-right tabular-nums text-gray-400">—</td>
-                  <td class="text-right tabular-nums font-semibold" [class.text-red-600]="(row.balance ?? 0) < 0">{{ row.balance | currency }}</td>
-                </tr>
-              } @else if (row.is_speculative) {
-                <tr
-                  class="row-clickable italic bg-amber-50"
-                  (click)="openSpeculative(row)"
-                >
-                  <td class="hidden md:table-cell text-sm text-gray-500 whitespace-nowrap">{{ row.trandate | date:'shortDate' }}</td>
-                  <td class="hidden md:table-cell text-sm text-gray-400">{{ row.reference }}</td>
-                  <td class="truncate max-w-0">
-                    <span class="cell-primary">{{ row.payee }}</span>
-                  </td>
-                  <td class="hidden lg:table-cell text-sm text-gray-400 truncate max-w-0">{{ row.memo }}</td>
-                  <td
-                    class="text-right tabular-nums"
-                    [class.text-blue-600]="(row.amount ?? 0) > 0"
-                    [class.text-amber-600]="(row.amount ?? 0) < 0"
-                  >{{ row.amount | currency }}</td>
-                  <td class="text-right tabular-nums" [class.text-red-600]="(row.balance ?? 0) < 0">{{ row.balance | currency }}</td>
-                </tr>
-              } @else {
-                <tr
-                  class="row-clickable"
-                  (click)="openRecorded(row.tid!)"
-                >
-                  <td class="hidden md:table-cell text-sm text-gray-500 whitespace-nowrap">{{ row.trandate | date:'shortDate' }}</td>
-                  <td class="hidden md:table-cell text-sm text-gray-400">{{ row.reference }}</td>
-                  <td class="truncate max-w-0">
-                    <span class="cell-primary">{{ row.payee }}</span>
-                  </td>
-                  <td class="hidden lg:table-cell text-sm text-gray-400 truncate max-w-0">{{ row.memo }}</td>
-                  <td
-                    class="text-right tabular-nums"
-                    [class.text-blue-600]="(row.amount ?? 0) > 0"
-                    [class.text-amber-600]="(row.amount ?? 0) < 0"
-                  >{{ row.amount | currency }}</td>
-                  <td class="text-right tabular-nums" [class.text-red-600]="(row.balance ?? 0) < 0">{{ row.balance | currency }}</td>
-                </tr>
-              }
-            }
-          </tbody>
-        </table>
-      </div>
-    }
-
-    @if (rows().length === 0) {
+    @if (report(); as r) {
+      <app-ledger-table
+        [report]="r"
+        (openTransaction)="openRecorded($event)"
+        (openSpeculative)="openSpeculative($event)"
+      />
+    } @else {
       <div class="card p-6 text-center text-gray-500 flex flex-col gap-1">
-        <p class="text-sm">No data for this account and date range.</p>
-        <p class="text-xs text-gray-400">Select a balance sheet account and click Generate to view the ledger.</p>
+        <p class="text-sm">Select a balance sheet account and click Generate to view the ledger.</p>
+        <p class="text-xs text-gray-400">Predicted recurring transactions for the next three weeks are shown in amber.</p>
       </div>
     }
   </div>
